@@ -5,6 +5,15 @@ All notable changes to ogmara-bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.40.2] - 2026-12-03
+
+### Security
+
+- **`ws` 8.21.3 → 8.23.1** (GHSA-37g9-w4hg-h9qr: memory exhaustion via
+  unbounded automatic pong responses, affects 8.0.0–8.22.2). Runtime
+  dependency, pulled in by `@google/genai` and `openai`; lockfile-only, within
+  their existing `ws ^8` range. `npm audit`: 0.
+
 ## [0.40.1] - 2026-11-22
 
 ### Security
