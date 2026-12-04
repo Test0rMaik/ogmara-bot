@@ -27,7 +27,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { addressToPubkey, normalizeWalletSig } from '@ogmara/sdk';
 
 /** How long a challenge nonce stays valid. Matches the node dashboard. */

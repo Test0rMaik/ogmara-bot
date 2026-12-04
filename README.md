@@ -40,7 +40,7 @@ live posting.
 
 ## Requirements
 
-- Node.js 22 or newer
+- Node.js 22.12 or newer (`@ogmara/sdk` needs it)
 - An Ogmara L2 node to publish through (yours or a public one)
 - A **dedicated** Klever wallet for the bot — `--init` can generate one for you
   (see [Quickstart](#quickstart)), or bring your own
@@ -429,12 +429,10 @@ a day — an unbounded command module could spend them all by breakfast and your
 bot would post no news for the rest of the day. Half the quota goes to commands,
 half stays reserved for posting.
 
-Three things startup refuses rather than limping on:
+Two things startup refuses rather than limping on:
 
 - a command name with **no handler in this build** — advertising a command the
   bot silently ignores reads to a user as a broken bot;
-- a **private channel** — those are force-encrypted and this build replies in
-  plaintext only, so it would answer nothing there;
 - an **empty `channels` list** — there is no "everywhere I've joined" default.
 
 `posting.dryRun` covers replies too, so you can point a configured bot at a live

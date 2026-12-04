@@ -7,6 +7,7 @@ import {
   WalletSigner,
   computeChannelScope,
   deriveVaultBackupKey,
+  encBindClaim,
   encryptDmContent,
   generateDeviceEncKeypair,
   openKeyVault,
@@ -47,6 +48,9 @@ function fakeClient(overrides: Partial<Record<string, (...args: any[]) => any>> 
   return {
     getEncKeys: vi.fn(async () => ({ address: 'klv1bot', keys: [] })),
     publishEncKeyEnvelope: vi.fn(async () => ({})),
+    // A node without signed bindings by default, so a test reaching the
+    // re-bind gate takes the fail-closed branch on purpose, not via a TypeError.
+    health: vi.fn(async () => ({ version: '0.141.0' })),
     getKeyEnvelope: vi.fn(async () => {
       throw new Error('API error (404): not found');
     }),
@@ -110,23 +114,90 @@ describe('loadOrCreateDeviceIdentity', () => {
 });
 
 describe('ChannelKeyService.ensureBinding', () => {
-  it('does nothing when the registry already lists this exact device/enc_pub', async () => {
+  /** A registry row for `identity`, wallet-signed the way the node serves a bound one. */
+  async function boundRow(signer: WalletSigner, identity: { deviceId: string; encPubHex: string }) {
+    const ts = 1_700_000_000_000;
+    const claim = encBindClaim(identity.encPubHex, identity.deviceId, signer.address, ts, 'testnet');
+    const sig = await signer.signKleverMessage(new TextEncoder().encode(claim));
+    return {
+      device_id: identity.deviceId,
+      enc_pub: identity.encPubHex,
+      created_at: 1,
+      ts,
+      bound: true,
+      wallet_signature: Buffer.from(sig).toString('base64'),
+    };
+  }
+
+  it('does nothing when the registry lists this device with a valid wallet binding', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: 'ab'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const signer = await testSigner();
+    const row = await boundRow(signer, identity);
+    const client = fakeClient({
+      getEncKeys: vi.fn(async () => ({ address: signer.address, keys: [row] })),
+    });
+    const warn = vi.fn();
+    const service = new ChannelKeyService(client, signer, identity, warn);
+
+    expect(await service.ensureBinding(signer.address, 'testnet')).toBe('bound');
+
+    expect(client.publishEncKeyEnvelope).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('re-binds a listed but unbound row when the node stores signed bindings', async () => {
+    // A row published before l2-node 0.142 reads `bound: false`; clients
+    // refuse to wrap channel keys to it, so skipping it starved the bot.
     const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
     const identity = { deviceId: 'ab'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
     const signer = await testSigner();
     const client = fakeClient({
       getEncKeys: vi.fn(async () => ({
         address: signer.address,
-        keys: [{ device_id: identity.deviceId, enc_pub: identity.encPubHex, created_at: 1 }],
+        keys: [{ device_id: identity.deviceId, enc_pub: identity.encPubHex, created_at: 1, bound: false }],
       })),
+      health: vi.fn(async () => ({ version: '0.155.0', features: ['key_commitment_v1'] })),
     });
-    const warn = vi.fn();
-    const service = new ChannelKeyService(client, signer, identity, warn);
+    const service = new ChannelKeyService(client, signer, identity, vi.fn());
 
     await service.ensureBinding(signer.address, 'testnet');
 
-    expect(client.publishEncKeyEnvelope).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
+    expect(client.publishEncKeyEnvelope).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-binds a row whose wallet signature does not verify', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: 'ab'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const signer = await testSigner();
+    const row = { ...(await boundRow(signer, identity)), ts: 1_700_000_000_001 };
+    const client = fakeClient({
+      getEncKeys: vi.fn(async () => ({ address: signer.address, keys: [row] })),
+      health: vi.fn(async () => ({ version: '0.155.0', features: ['key_commitment_v1'] })),
+    });
+    const service = new ChannelKeyService(client, signer, identity, vi.fn());
+
+    await service.ensureBinding(signer.address, 'testnet');
+
+    expect(client.publishEncKeyEnvelope).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-bind an unbound row on a node without signed bindings (spends the 10/h budget for nothing)', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: 'ab'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const signer = await testSigner();
+    const keys = [{ device_id: identity.deviceId, enc_pub: identity.encPubHex, created_at: 1 }];
+    for (const health of [
+      vi.fn(async () => ({ version: '0.141.9' })),
+      vi.fn(async () => {
+        throw new Error('network down');
+      }),
+    ]) {
+      const client = fakeClient({ getEncKeys: vi.fn(async () => ({ address: signer.address, keys })), health });
+      const service = new ChannelKeyService(client, signer, identity, vi.fn());
+      expect(await service.ensureBinding(signer.address, 'testnet')).toBe('unbound');
+      expect(client.publishEncKeyEnvelope).not.toHaveBeenCalled();
+    }
   });
 
   it('publishes a binding when the registry does not list this device yet', async () => {
@@ -137,7 +208,7 @@ describe('ChannelKeyService.ensureBinding', () => {
     const warn = vi.fn();
     const service = new ChannelKeyService(client, signer, identity, warn);
 
-    await service.ensureBinding(signer.address, 'testnet');
+    expect(await service.ensureBinding(signer.address, 'testnet')).toBe('published');
 
     expect(client.publishEncKeyEnvelope).toHaveBeenCalledTimes(1);
     const [walletArg, envelopeArg] = client.publishEncKeyEnvelope.mock.calls[0];
@@ -158,7 +229,7 @@ describe('ChannelKeyService.ensureBinding', () => {
     const warn = vi.fn();
     const service = new ChannelKeyService(client, signer, identity, warn);
 
-    await expect(service.ensureBinding(signer.address, 'testnet')).resolves.toBeUndefined();
+    await expect(service.ensureBinding(signer.address, 'testnet')).resolves.toBe('failed');
     expect(warn).toHaveBeenCalledTimes(1);
     expect(client.publishEncKeyEnvelope).not.toHaveBeenCalled();
   });
@@ -475,5 +546,276 @@ describe('ChannelKeyService key vault', () => {
     expect(toHex(merged.chan[`${otherScopeHex}:1`]!)).toBe(toHex(otherKey)); // old key preserved
     const newScopeHex = toHex(computeChannelScope(newChannelId));
     expect(toHex(merged.chan[`${newScopeHex}:1`]!)).toBe(toHex(newKey)); // new key added
+  });
+
+  it('restore ignores keyring alias names — an alias-only epoch never becomes a NaN "latest"', async () => {
+    // A vault shared with a web/desktop/mobile keyring client carries names
+    // like `S:E#ns1` and `S:E#pri`. Parsed as epochs they gave NaN, which no
+    // real epoch ever beat, and every encrypted reply in the channel threw.
+    const channelId = 9;
+    const scopeHex = toHex(computeChannelScope(channelId));
+    const bk = deriveVaultBackupKey(FAKE_SIG);
+    const sealed = sealKeyVault(bk, {
+      conv: {},
+      chan: {
+        [`${scopeHex}:5#ns1`]: new Uint8Array(32).fill(7),
+        [`${scopeHex}:3#pri`]: new Uint8Array(32).fill(8),
+        [`${scopeHex}:3`]: new Uint8Array(32).fill(8),
+        [`${scopeHex}:4~1`]: new Uint8Array(32).fill(6),
+      },
+    });
+    const client = fakeClient({ getKeyVault: vi.fn(async () => sealed) });
+    const service = new ChannelKeyService(client, await testSigner(), identity, vi.fn());
+    await service.restoreFromVault();
+
+    const envelope = await service.encryptedReplyEnvelope(channelId, 'hi', []);
+
+    expect(envelope).not.toBeNull();
+    const { decode } = await import('@msgpack/msgpack');
+    const payload = decode(
+      (decode(envelope!) as Record<string, unknown>)['payload'] as Uint8Array,
+    ) as Record<string, unknown>;
+    expect(payload['key_epoch']).toBe(3);
+  });
+
+  it('backup never overwrites a different key under the same name, and keeps alias entries', async () => {
+    const channelId = 2;
+    const scope = computeChannelScope(channelId);
+    const scopeHex = toHex(scope);
+    const usersKey = new Uint8Array(32).fill(4);
+    const servedKey = new Uint8Array(32).fill(2);
+    const aliasKey = new Uint8Array(32).fill(3);
+    const bk = deriveVaultBackupKey(FAKE_SIG);
+    let currentRemote = sealKeyVault(bk, {
+      conv: {},
+      chan: { [`${scopeHex}:1`]: usersKey, [`${scopeHex}:1#alt5`]: aliasKey },
+    });
+    const client = fakeClient({
+      getKeyEnvelope: vi.fn(async () => {
+        const wrapped = wrapConvKey(servedKey, fromHex(identity.encPubHex), scope);
+        return {
+          key_scope: scopeHex,
+          epoch: 1,
+          envelope: { eph_pub: toHex(wrapped.ephPub), nonce: toHex(wrapped.nonce), wrapped: toHex(wrapped.wrapped) },
+        };
+      }),
+      getKeyVault: vi.fn(async () => currentRemote),
+      syncKeyVault: vi.fn(async (data: any) => {
+        currentRemote = data;
+      }),
+    });
+    const service = new ChannelKeyService(client, await testSigner(), identity, vi.fn());
+
+    const { content, nonce } = encryptDmContent(servedKey, scope, 1, { text: '/about' });
+    expect(await service.decryptChannelMessage(channelId, content, nonce, 1)).toEqual({ text: '/about' });
+    await vi.waitFor(() => expect(client.syncKeyVault).toHaveBeenCalledTimes(1));
+
+    const merged = openKeyVault(bk, currentRemote);
+    expect(toHex(merged.chan[`${scopeHex}:1`]!)).toBe(toHex(usersKey));
+    expect(toHex(merged.chan[`${scopeHex}:1#alt5`]!)).toBe(toHex(aliasKey));
+  });
+});
+
+describe('ChannelKeyService stale vault keys', () => {
+  const CHANNEL_ID = 11;
+
+  async function setup(vaultKey: Uint8Array, nodeKey: Uint8Array | null) {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: '12'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const scope = computeChannelScope(CHANNEL_ID);
+    const scopeHex = toHex(scope);
+    const bk = deriveVaultBackupKey(FAKE_SIG);
+    const sealed = sealKeyVault(bk, { conv: {}, chan: { [`${scopeHex}:1`]: vaultKey } });
+    const client = fakeClient({
+      getKeyVault: vi.fn(async () => sealed),
+      ...(nodeKey !== null && {
+        getKeyEnvelope: vi.fn(async () => {
+          const wrapped = wrapConvKey(nodeKey, fromHex(identity.encPubHex), scope);
+          return {
+            key_scope: scopeHex,
+            epoch: 1,
+            envelope: { eph_pub: toHex(wrapped.ephPub), nonce: toHex(wrapped.nonce), wrapped: toHex(wrapped.wrapped) },
+          };
+        }),
+      }),
+    });
+    const service = new ChannelKeyService(client, await testSigner(), identity, vi.fn());
+    await service.restoreFromVault();
+    return { client, service, scope };
+  }
+
+  it('replaces a stale restored key with the node-served one that opens the message', async () => {
+    const staleKey = new Uint8Array(32).fill(1);
+    const realKey = new Uint8Array(32).fill(2);
+    const { client, service, scope } = await setup(staleKey, realKey);
+
+    const first = encryptDmContent(realKey, scope, 1, { text: '/about' });
+    expect(await service.decryptChannelMessage(CHANNEL_ID, first.content, first.nonce, 1)).toEqual({ text: '/about' });
+    const second = encryptDmContent(realKey, scope, 1, { text: '/help' });
+    expect(await service.decryptChannelMessage(CHANNEL_ID, second.content, second.nonce, 1)).toEqual({ text: '/help' });
+    expect(client.getKeyEnvelope).toHaveBeenCalledTimes(1); // switched for good, no re-fetch per message
+  });
+
+  it('keeps a good restored key when a junk frame fails and the node has no envelope', async () => {
+    const vaultKey = new Uint8Array(32).fill(3);
+    const { client, service, scope } = await setup(vaultKey, null); // node 404s
+
+    expect(
+      await service.decryptChannelMessage(CHANNEL_ID, new Uint8Array([1, 2, 3]), new Uint8Array(24), 1),
+    ).toBe('error');
+    expect(client.getKeyEnvelope).toHaveBeenCalledTimes(1);
+
+    const real = encryptDmContent(vaultKey, scope, 1, { text: '/about' });
+    expect(await service.decryptChannelMessage(CHANNEL_ID, real.content, real.nonce, 1)).toEqual({ text: '/about' });
+  });
+
+  it('keeps the restored key when the node-served key does not open the frame either', async () => {
+    const vaultKey = new Uint8Array(32).fill(3);
+    const otherKey = new Uint8Array(32).fill(4);
+    const { service, scope } = await setup(vaultKey, otherKey);
+
+    expect(
+      await service.decryptChannelMessage(CHANNEL_ID, new Uint8Array([9, 9, 9]), new Uint8Array(24), 1),
+    ).toBe('error');
+    const real = encryptDmContent(vaultKey, scope, 1, { text: '/about' });
+    expect(await service.decryptChannelMessage(CHANNEL_ID, real.content, real.nonce, 1)).toEqual({ text: '/about' });
+  });
+
+  it('a key fetched this run is never re-fetched on a decrypt failure', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: '34'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const scope = computeChannelScope(CHANNEL_ID);
+    const key = new Uint8Array(32).fill(5);
+    const client = fakeClient({
+      getKeyEnvelope: vi.fn(async () => {
+        const wrapped = wrapConvKey(key, fromHex(identity.encPubHex), scope);
+        return {
+          key_scope: toHex(scope),
+          epoch: 1,
+          envelope: { eph_pub: toHex(wrapped.ephPub), nonce: toHex(wrapped.nonce), wrapped: toHex(wrapped.wrapped) },
+        };
+      }),
+    });
+    const service = new ChannelKeyService(client, await testSigner(), identity, vi.fn());
+    const real = encryptDmContent(key, scope, 1, { text: '/about' });
+    await service.decryptChannelMessage(CHANNEL_ID, real.content, real.nonce, 1);
+
+    expect(
+      await service.decryptChannelMessage(CHANNEL_ID, new Uint8Array([1]), new Uint8Array(24), 1),
+    ).toBe('error');
+    expect(client.getKeyEnvelope).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ChannelKeyService vault after a node switch', () => {
+  it('never publishes a cache-only vault over one it has already seen', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: '56'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const scope = computeChannelScope(3);
+    const scopeHex = toHex(scope);
+    const bk = deriveVaultBackupKey(FAKE_SIG);
+    const sealed = sealKeyVault(bk, { conv: {}, chan: { [`${scopeHex}:1`]: new Uint8Array(32).fill(1) } });
+    const service = new ChannelKeyService(
+      fakeClient({ getKeyVault: vi.fn(async () => sealed) }),
+      await testSigner(),
+      identity,
+      vi.fn(),
+    );
+    await service.restoreFromVault();
+
+    // Live switch to a node that has not pulled the vault yet.
+    const key2 = new Uint8Array(32).fill(2);
+    const scope2 = computeChannelScope(4);
+    const unsynced = fakeClient({
+      getKeyEnvelope: vi.fn(async () => {
+        const wrapped = wrapConvKey(key2, fromHex(identity.encPubHex), scope2);
+        return {
+          key_scope: toHex(scope2),
+          epoch: 1,
+          envelope: { eph_pub: toHex(wrapped.ephPub), nonce: toHex(wrapped.nonce), wrapped: toHex(wrapped.wrapped) },
+        };
+      }),
+    }); // getKeyVault → null
+    service.setClient(unsynced);
+    const msg = encryptDmContent(key2, scope2, 1, { text: '/about' });
+    expect(await service.decryptChannelMessage(4, msg.content, msg.nonce, 1)).toEqual({ text: '/about' });
+    await vi.waitFor(() => expect(unsynced.getKeyVault).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(unsynced.syncKeyVault).not.toHaveBeenCalled();
+  });
+});
+
+describe('ChannelKeyService first vault backup', () => {
+  it('a new wallet whose first vault publish failed still publishes on the next pass', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: '78'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    let failNext = true;
+    const client = fakeClient({
+      syncKeyVault: vi.fn(async () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('API error (429): slow down');
+        }
+      }),
+    }); // getKeyVault → null throughout: a wallet with no vault yet
+    const warn = vi.fn();
+    const service = new ChannelKeyService(client, await testSigner(), identity, warn);
+    await service.restoreFromVault();
+
+    for (const channelId of [5, 6]) {
+      const scope = computeChannelScope(channelId);
+      const key = new Uint8Array(32).fill(channelId);
+      client.getKeyEnvelope = vi.fn(async () => {
+        const wrapped = wrapConvKey(key, fromHex(identity.encPubHex), scope);
+        return {
+          key_scope: toHex(scope),
+          epoch: 1,
+          envelope: { eph_pub: toHex(wrapped.ephPub), nonce: toHex(wrapped.nonce), wrapped: toHex(wrapped.wrapped) },
+        };
+      });
+      const msg = encryptDmContent(key, scope, 1, { text: '/about' });
+      expect(await service.decryptChannelMessage(channelId, msg.content, msg.nonce, 1)).toEqual({ text: '/about' });
+      await vi.waitFor(() => expect(client.syncKeyVault).toHaveBeenCalledTimes(channelId === 5 ? 1 : 2));
+    }
+  });
+});
+
+describe('ChannelKeyService untrusted epochs', () => {
+  const CHANNEL_ID = 42;
+
+  it('refuses a key the node serves under a different epoch than the one asked for', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: 'cd'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const scope = computeChannelScope(CHANNEL_ID);
+    const nodeKey = new Uint8Array(32).fill(6);
+    const client = fakeClient({
+      getKeyEnvelope: vi.fn(async () => {
+        const wrapped = wrapConvKey(nodeKey, fromHex(identity.encPubHex), scope);
+        return {
+          key_scope: toHex(scope),
+          epoch: 100_000,
+          envelope: { eph_pub: toHex(wrapped.ephPub), nonce: toHex(wrapped.nonce), wrapped: toHex(wrapped.wrapped) },
+        };
+      }),
+    });
+    const service = new ChannelKeyService(client, await testSigner(), identity, vi.fn());
+    const { content, nonce } = encryptDmContent(nodeKey, scope, 1, { text: '/about' });
+
+    expect(await service.decryptChannelMessage(CHANNEL_ID, content, nonce, 1)).toBe('waiting');
+    expect(await service.encryptedReplyEnvelope(CHANNEL_ID, 'hi', [])).toBeNull(); // nothing cached
+  });
+
+  it('never fetches for a malformed epoch from a message payload', async () => {
+    const { privateKey, publicKeyHex } = generateDeviceEncKeypair();
+    const identity = { deviceId: 'cd'.repeat(32), encPriv: privateKey, encPubHex: publicKeyHex };
+    const client = fakeClient();
+    const service = new ChannelKeyService(client, await testSigner(), identity, vi.fn());
+
+    for (const epoch of [Number.NaN, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+      expect(
+        await service.decryptChannelMessage(CHANNEL_ID, new Uint8Array([1]), new Uint8Array(24), epoch),
+      ).toBe('waiting');
+    }
+    expect(client.getKeyEnvelope).not.toHaveBeenCalled();
   });
 });

@@ -29,6 +29,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
+  acceptFetchedEnvelope,
   buildDeviceEncBinding,
   buildEncryptedChannelEdit,
   buildEncryptedChannelMessage,
@@ -42,6 +43,7 @@ import {
   sealKeyVault,
   unwrapConvKey,
   VAULT_SIGN_CLAIM,
+  verifyEncKeyBinding,
   type ButtonRow,
   type OgmaraClient,
   type VaultKeyring,
@@ -49,6 +51,47 @@ import {
   type WrappedKey,
 } from '@ogmara/sdk';
 import { httpStatusFromError } from './ogmara.js';
+
+/**
+ * A plain `${channelScopeHex}:${epoch}` vault name — the only form this bot
+ * reads into its cache. A vault shared with a keyring client (web, desktop,
+ * mobile) also carries alias names (`S:E#pri`, `S:E#alt<n>`, `S:E#ns<n>`,
+ * `S:E#ovf<n>`, older mobile `S:E~<n>`); parsing those as epochs gave NaN,
+ * which no later epoch ever beat, so the channel's replies failed for good.
+ * They stay untouched in the remote vault (the backup re-reads and merges it).
+ * No leading zeros (one name per epoch, as the SDK keyring reads it); 15
+ * digits keeps the epoch a safe integer.
+ */
+const SLOT_NAME = /^[0-9a-f]{64}:(0|[1-9]\d{0,14})$/;
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}
+
+/**
+ * Outcome of {@link ChannelKeyService.ensureBinding}. `'unbound'`: the row is
+ * listed but not wallet-signed, and the node predates signed bindings, so no
+ * re-bind was attempted.
+ */
+export type BindingStatus = 'bound' | 'published' | 'unbound' | 'failed';
+
+/**
+ * Whether the node stores and serves wallet-signed enc-key bindings
+ * (l2-node 0.142.0+; 0.143.0 advertises `key_commitment_v1`). On an older
+ * node every row reads unbound whatever we publish, so re-binding there only
+ * spends the wallet's DeviceEnc budget (10/h). Unknown → false (no re-bind).
+ * Same rule as web's `nodeSupportsSignedBindings`.
+ */
+function nodeSupportsSignedBindings(health: { version?: unknown; features?: unknown }): boolean {
+  if (Array.isArray(health.features) && health.features.includes('key_commitment_v1')) return true;
+  if (typeof health.version !== 'string') return false;
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(health.version);
+  if (!m) return false;
+  return Number(m[1]) > 0 || Number(m[2]) >= 142;
+}
 
 const toHex = (b: Uint8Array): string =>
   Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -181,7 +224,23 @@ export class ChannelKeyService {
   readonly #warn: (message: string) => void;
   /** `${channelScopeHex}:${epoch}` → the unwrapped 32-byte channel key. */
   readonly #cache = new Map<string, Uint8Array>();
+  /**
+   * `#cache` names whose key came from the vault, not from this run's own
+   * fetch. The backup never overwrites a different vault entry, so a stale
+   * one would otherwise shadow the node-served key forever: on a decrypt
+   * failure such a key gets one re-fetch (see `decryptChannelMessage`).
+   */
+  readonly #fromVault = new Set<string>();
   #vaultBackupPending = false;
+  /**
+   * A remote vault was read at least once. A later "no vault" answer then
+   * means this node has not synced it yet (e.g. after a live node switch),
+   * not that none exists — publishing our cache alone would replace the
+   * wallet's whole vault network-wide (last write wins).
+   */
+  #vaultSeen = false;
+  /** The latch skip above has been logged once this run. */
+  #vaultSkipWarned = false;
   /** A `#backupToVault` call arrived while one was already in flight. */
   #vaultBackupDirty = false;
   /**
@@ -229,7 +288,7 @@ export class ChannelKeyService {
    * is logged and does not stop the bot starting, since posting/news still
    * work without it — it just means this run can't receive new keys yet.
    */
-  async ensureBinding(walletAddress: string, network: string): Promise<void> {
+  async ensureBinding(walletAddress: string, network: string): Promise<BindingStatus> {
     // Snapshotted once — this method reads the client twice, across two
     // awaits, so a setClient() swap (a live node.url/network change) landing
     // in between must not let the fetch and the publish it's based on go to
@@ -237,12 +296,26 @@ export class ChannelKeyService {
     const client = this.#client;
     try {
       const existing = await client.getEncKeys(walletAddress);
-      const alreadyBound = existing.keys.some(
+      const ours = existing.keys.filter(
         (k) =>
           k.device_id.toLowerCase() === this.#identity.deviceId.toLowerCase() &&
           k.enc_pub.toLowerCase() === this.#identity.encPubHex.toLowerCase(),
       );
-      if (alreadyBound) return;
+      if (ours.length > 0) {
+        // Listed is not enough: since l2-node 0.142 clients only wrap channel
+        // keys to WALLET-SIGNED rows, so a row published before that reads
+        // `bound: false` and this bot would never receive a key again.
+        for (const row of ours) {
+          if ((await verifyEncKeyBinding(row, walletAddress, network)).status === 'bound') return 'bound';
+        }
+        let supported = false;
+        try {
+          supported = nodeSupportsSignedBindings(await client.health());
+        } catch {
+          // Unknown node version: fail closed, no re-bind.
+        }
+        if (!supported) return 'unbound';
+      }
 
       const envelope = await buildDeviceEncBinding({
         walletAddress,
@@ -253,12 +326,14 @@ export class ChannelKeyService {
           this.#signer.signKleverMessage(new TextEncoder().encode(claim)),
       });
       await client.publishEncKeyEnvelope(walletAddress, envelope);
+      return 'published';
     } catch (err) {
       this.#warn(
         '  warning: could not publish this device\'s encryption-key binding ' +
           `(${err instanceof Error ? err.message : String(err)}) — encrypted channels will not ` +
           'work until this succeeds; will retry on next start.',
       );
+      return 'failed';
     }
   }
 
@@ -277,15 +352,26 @@ export class ChannelKeyService {
       const remote = await this.#client.getKeyVault();
       if (remote === null) return; // nothing published yet — not an error
       const keyring = openKeyVault(bk, remote);
-      for (const [scopedEpoch, key] of Object.entries(keyring.chan)) {
-        this.#cache.set(scopedEpoch, key);
-      }
+      this.#vaultSeen = true;
       // The vault may carry more than one epoch per channel (e.g. shared
       // with another of this wallet's clients that keeps history for
       // FullHistory channels) — this bot only ever needs the current one.
-      for (const scopeHex of new Set([...this.#cache.keys()].map((k) => k.split(':')[0]!))) {
-        const latest = this.#cachedLatest(scopeHex);
-        if (latest !== null) this.#pruneOlderEpochs(scopeHex, latest.epoch);
+      // One pass picks the highest epoch per scope (linear in the vault size;
+      // a per-scope rescan was quadratic for a large shared vault).
+      const latest = new Map<string, { name: string; epoch: number; key: Uint8Array }>();
+      for (const [scopedEpoch, key] of Object.entries(keyring.chan)) {
+        if (!SLOT_NAME.test(scopedEpoch) || key.length !== 32) continue;
+        const [scopeHex, epochStr] = scopedEpoch.split(':') as [string, string];
+        const epoch = Number(epochStr);
+        const best = latest.get(scopeHex);
+        if (best === undefined || epoch > best.epoch) latest.set(scopeHex, { name: scopedEpoch, epoch, key });
+      }
+      // Called once at startup, before any fetch fills the cache, so there is
+      // nothing older to prune here — and no per-scope cache rescan.
+      for (const { name, key } of latest.values()) {
+        if (this.#cache.has(name)) continue;
+        this.#cache.set(name, key);
+        this.#fromVault.add(name);
       }
     } catch (err) {
       this.#warn(
@@ -324,17 +410,36 @@ export class ChannelKeyService {
       let keyring: VaultKeyring;
       try {
         const remote = await client.getKeyVault();
+        if (remote === null && this.#vaultSeen) {
+          if (!this.#vaultSkipWarned) {
+            this.#vaultSkipWarned = true;
+            this.#warn(
+              '  warning: this node has no key vault for this wallet although one was read earlier ' +
+                '(not synced yet?) — not backing up channel keys rather than replace the whole vault.',
+            );
+          }
+          return;
+        }
         keyring = remote === null ? emptyKeyring() : openKeyVault(bk, remote);
+        if (remote !== null) this.#vaultSeen = true;
       } catch {
         // Can't safely merge into a vault we can't read — skip this pass
         // rather than risk overwriting content keys we cannot see.
         return;
       }
       for (const [scopedEpoch, key] of this.#cache) {
+        // Never overwrite a different key under the same name: in a vault
+        // shared with this wallet's other clients that entry may be the
+        // user's own key, while ours is merely node-served. Ours stays in
+        // memory and can be fetched again; theirs might exist nowhere else.
+        const held = keyring.chan[scopedEpoch];
+        if (held !== undefined && !bytesEqual(held, key)) continue;
         keyring.chan[scopedEpoch] = key;
       }
       const sealed = sealKeyVault(bk, keyring);
       await client.syncKeyVault(sealed);
+      // A vault now exists (we just created it, if the read was "none").
+      this.#vaultSeen = true;
     } catch (err) {
       this.#warn(
         `  warning: could not back up channel keys to the key vault (${err instanceof Error ? err.message : String(err)})`,
@@ -367,7 +472,10 @@ export class ChannelKeyService {
   #pruneOlderEpochs(scopeHex: string, keepEpoch: number): void {
     for (const k of this.#cache.keys()) {
       const [hex, epochStr] = k.split(':');
-      if (hex === scopeHex && Number(epochStr) < keepEpoch) this.#cache.delete(k);
+      if (hex === scopeHex && Number(epochStr) < keepEpoch) {
+        this.#cache.delete(k);
+        this.#fromVault.delete(k);
+      }
     }
   }
 
@@ -390,12 +498,35 @@ export class ChannelKeyService {
     channelId: number,
     epoch: number,
   ): Promise<{ key: Uint8Array; epoch: number } | 'missing'> {
+    // `epoch` comes from an incoming message's payload: attacker-controlled.
+    if (!Number.isSafeInteger(epoch) || epoch < 0) return 'missing';
     const scope = computeChannelScope(channelId);
     const scopeHex = toHex(scope);
 
     const cached = this.#cache.get(`${scopeHex}:${epoch}`);
     if (cached !== undefined) return { key: cached, epoch };
 
+    const key = await this.#fetchKey(scope, scopeHex, epoch);
+    if (key === 'missing') return 'missing';
+    this.#storeFetched(scopeHex, epoch, key);
+    return { key, epoch };
+  }
+
+  /** Cache a key this run fetched itself, drop older epochs, back it up. */
+  #storeFetched(scopeHex: string, epoch: number, key: Uint8Array): void {
+    const name = `${scopeHex}:${epoch}`;
+    this.#cache.set(name, key);
+    this.#fromVault.delete(name);
+    this.#pruneOlderEpochs(scopeHex, epoch);
+    void this.#backupToVault();
+  }
+
+  /**
+   * Fetch and unwrap this device's envelope for exactly `epoch`, under the
+   * per-channel fetch cooldown (see {@link ChannelKeyService.#resolveKey}).
+   * Caches nothing. A 404 is `'missing'`; other fetch errors throw.
+   */
+  async #fetchKey(scope: Uint8Array, scopeHex: string, epoch: number): Promise<Uint8Array | 'missing'> {
     const lastAttempt = this.#lastFetchAttempt.get(scopeHex) ?? 0;
     if (Date.now() - lastAttempt < ChannelKeyService.FETCH_COOLDOWN_MS) return 'missing';
     this.#lastFetchAttempt.set(scopeHex, Date.now());
@@ -408,17 +539,17 @@ export class ChannelKeyService {
       throw err;
     }
     if (resp.envelope === null || resp.epoch === null) return 'missing';
+    // The node must answer for the epoch we asked about: one labelling a key
+    // with a far higher epoch would otherwise prune the real current key and
+    // make every reply go out under a key of its choosing.
+    if (!acceptFetchedEnvelope(epoch, resp.epoch)) return 'missing';
 
     const wrapped: WrappedKey = {
       ephPub: hexToBytes(resp.envelope.eph_pub),
       nonce: hexToBytes(resp.envelope.nonce),
       wrapped: hexToBytes(resp.envelope.wrapped),
     };
-    const key = unwrapConvKey(wrapped, this.#identity.encPriv, scope);
-    this.#cache.set(`${scopeHex}:${resp.epoch}`, key);
-    this.#pruneOlderEpochs(scopeHex, resp.epoch);
-    void this.#backupToVault();
-    return { key, epoch: resp.epoch };
+    return unwrapConvKey(wrapped, this.#identity.encPriv, scope);
   }
 
   /**
@@ -438,6 +569,26 @@ export class ChannelKeyService {
     const scope = computeChannelScope(channelId);
     try {
       const pt = decryptDmContent(resolved.key, scope, keyEpoch, encContent, encNonce);
+      return { text: pt.text };
+    } catch {
+      // fall through
+    }
+    // A key restored from the vault may be stale (another client's entry
+    // under the same name). Ask the node once, under the fetch cooldown, and
+    // switch only if ITS key opens this message — a junk frame alone must not
+    // evict a good vault key that the node may no longer hold.
+    const scopeHex = toHex(scope);
+    if (!this.#fromVault.has(`${scopeHex}:${keyEpoch}`)) return 'error';
+    let fetched: Uint8Array | 'missing';
+    try {
+      fetched = await this.#fetchKey(scope, scopeHex, keyEpoch);
+    } catch {
+      return 'error';
+    }
+    if (fetched === 'missing' || bytesEqual(fetched, resolved.key)) return 'error';
+    try {
+      const pt = decryptDmContent(fetched, scope, keyEpoch, encContent, encNonce);
+      this.#storeFetched(scopeHex, keyEpoch, fetched);
       return { text: pt.text };
     } catch {
       return 'error';
@@ -493,6 +644,7 @@ export class ChannelKeyService {
       // Drop it so the next decrypt attempt re-fetches rather than reusing
       // a key the node will never again consider current.
       this.#cache.delete(`${scopeHex}:${resolved.epoch}`);
+      this.#fromVault.delete(`${scopeHex}:${resolved.epoch}`);
       this.#warn(
         `  warning: channel ${channelId}'s key rotated past this bot's cached epoch ` +
           `(${resolved.epoch} < floor ${floor}) — not replying until a member serves the new key.`,
@@ -552,6 +704,7 @@ export class ChannelKeyService {
     }
     if (resolved.epoch < floor) {
       this.#cache.delete(`${scopeHex}:${resolved.epoch}`);
+      this.#fromVault.delete(`${scopeHex}:${resolved.epoch}`);
       this.#warn(
         `  warning: channel ${channelId}'s key rotated past this bot's cached epoch ` +
           `(${resolved.epoch} < floor ${floor}) — not editing until a member serves the new key.`,

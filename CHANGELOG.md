@@ -5,6 +5,101 @@ All notable changes to ogmara-bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.41.0] - 2026-12-04
+
+### Changed
+
+- **`@ogmara/sdk` ^0.64.0 → ^0.73.0.** No API the bot calls changed
+  incompatibly between 0.64 and 0.73; the jump picks up the SDK's stricter
+  `federateChannel` signer handling and the vault `__proto__` hardening, and
+  provides the `verifyEncKeyBinding` / `acceptFetchedEnvelope` checks the
+  fixes below use.
+- **`@noble/hashes` 1.8.0 → 2.4.0** (exact pin, same version as the SDK, so
+  one copy is installed). The Keccak import in `src/panel/auth.ts` now uses the
+  `.js` subpath (`@noble/hashes/sha3.js`), which noble 2.x requires.
+- **`engines.node` `>=22` → `>=22.12.0`**, matching the SDK's supported range.
+  The Docker image (`node:22-alpine`) and CI (Node 22) already satisfy it.
+
+### Fixed
+
+Older problems in encrypted-channel key handling (`src/channelKeys.ts`),
+found by the audit of this upgrade:
+
+- **A bot could stop receiving private-channel keys for good.** Since
+  l2-node 0.142 clients only wrap channel keys to wallet-signed device rows.
+  The bot treated any registry row with its device id and key as bound, so a
+  binding published before 0.142 (`bound: false`) was never refreshed. The
+  bot now re-publishes unless the row verifies (`verifyEncKeyBinding`), and
+  only on a node that stores signed bindings, so it does not spend the
+  wallet's 10-per-hour binding budget on older nodes.
+- **Encrypted replies could fail for good in a channel.** In a key vault
+  shared with web, desktop or mobile, alias names such as `S:E#ns1` or
+  `S:E#pri` were read as epochs and became `NaN`; once one was the first
+  entry for a channel, every reply there threw. The restore now reads only
+  plain `scope:epoch` names and leaves all other entries in the vault.
+- **Startup with a large shared key vault is linear again.** The restore
+  picked the newest epoch per channel by rescanning the whole cache for each
+  channel, which was quadratic in the vault size (up to about 20 000 entries
+  at the node's 2 MiB limit). It now takes one pass.
+- **The startup log no longer always says "DeviceEnc: bound".** It now shows
+  what the binding step did: `bound`, `published`, `unbound` (listed but not
+  wallet-signed, and the node predates signed bindings) or `failed`.
+- **README:** requires Node.js 22.12; the stale line saying startup refuses
+  private channels (the bot has answered encrypted channels since 0.24) is
+  gone.
+
+### Security
+
+- **The vault backup no longer overwrites another key under the same name.**
+  In a shared vault, the bot's node-served key could replace the user's own
+  key for the same epoch. A differing entry is now left as it is. After a
+  restart the bot uses the vault's entry for that epoch; if that key fails to
+  open a message, the bot asks the node once (under the existing per-channel
+  fetch cooldown) and switches only if the node's key opens it, so a junk
+  message cannot knock out a good key the node may no longer hold.
+- **A backup can no longer replace the whole vault after a node switch.**
+  After a live `node.url` change to a node that had not synced the vault yet,
+  the bot read "no vault" and published one holding only its own cache, which
+  then replaced the wallet's full vault network-wide (last write wins). Once a
+  vault has been read or published, a later "no vault" answer now skips the
+  backup (with one warning per run). See Known limitations for restarts.
+- **A node can no longer choose the epoch of a fetched key.** The bot stored a
+  fetched key under whatever epoch the node returned and pruned every older
+  one, so a node answering with a far higher epoch could replace the real
+  current key. A key is now accepted only for the epoch that was asked for
+  (`acceptFetchedEnvelope`), and a malformed epoch from a message payload
+  never triggers a fetch.
+
+### Known limitations
+
+- **Channel keys the node serves are not author-verified.** The bot unwraps
+  the key envelope the node serves for its device without checking who
+  wrapped it (`verifyChannelKeyWrap`), and replies under keys that are not
+  final yet. A hostile node or a squatting member can therefore choose the key
+  the bot replies under. Moving the bot onto the SDK keyring, planned with the
+  post-quantum key work, fixes this.
+- The vault guard above lasts **one run**: after a restart against a node
+  that has not synced the wallet's vault, the bot cannot tell "not synced"
+  from "no vault" and may still publish a vault holding only its own keys.
+  This matters only for a wallet shared with web, desktop or mobile (the
+  README asks for a dedicated bot wallet). Vault v2's confirmed-404 rule fixes
+  it.
+- A **revoked** bot device key is re-published on the next start: the node
+  lists only active keys, so the bot cannot tell "revoked" from "not synced
+  here", and a fresh binding outranks the revocation. This affects every
+  client and is being fixed in the node (refuse a fresh binding for a revoked
+  key). Until then, after revoking the bot's device also delete its identity
+  file (`storage.deviceEncPath`, default `data/device-enc.json`) so it
+  generates a new key.
+- Node-served keys are backed up under the plain `scope:epoch` name when that
+  name is free, where the SDK keyring would use a sheddable `#ns<n>` name. A
+  wallet shared with a web, desktop or mobile client then counts them as
+  restored keys. Moving the bot onto the SDK keyring fixes this.
+
+Part of aligning every Ogmara repo on noble 2.4 before the post-quantum
+key-wrap work. `npm audit`: 0. Build and all 1127 tests pass. All three
+dependencies are runtime dependencies.
+
 ## [0.40.2] - 2026-12-03
 
 ### Security

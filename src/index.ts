@@ -503,9 +503,9 @@ async function run(args: CliArgs): Promise<number> {
   // Both best-effort — a hiccup here must not stop the bot starting, since
   // posting/news work regardless. It only means this run cannot receive new
   // channel keys (binding) or recover previously-known ones (vault) yet.
-  await channelKeys.ensureBinding(publisher.address, effective.node.network);
+  const binding = await channelKeys.ensureBinding(publisher.address, effective.node.network);
   await channelKeys.restoreFromVault();
-  console.log(`DeviceEnc: bound (device ${deviceIdentity.deviceId.slice(0, 12)}…) for encrypted channels`);
+  console.log(`DeviceEnc: ${binding} (device ${deviceIdentity.deviceId.slice(0, 12)}…) for encrypted channels`);
 
   const ledger = Ledger.load(effective.storage.ledgerPath, effective.storage.retentionDays);
   console.log(`Ledger:  ${effective.storage.ledgerPath} (${ledger.size} entries)`);
