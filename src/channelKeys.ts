@@ -492,7 +492,16 @@ interface ChannelKeysState {
   rebind: { key: string; attempts: number; nextAt: number } | null;
   /** Private channel id → its creator, pinned on first verified use. */
   creators: Record<string, string>;
+  /**
+   * Channels the node's record once confirmed encrypted (a channel never turns
+   * encryption off): a later node that lags or lies about the record can't
+   * make the bot reply in plaintext there after a restart.
+   */
+  encryptedChannels: number[];
 }
+
+/** Bound of the persisted encrypted-channel list. */
+const MAX_REMEMBERED_ENCRYPTED = 4096;
 
 /**
  * The state file next to the identity file, per configured network and wallet
@@ -509,7 +518,9 @@ export function channelKeysStatePath(deviceEncPath: string, network: string, wal
  * instead of starting an empty vault over a real one) and no pins.
  */
 function loadState(path: string, warn: (m: string) => void): ChannelKeysState {
-  const fresh: ChannelKeysState = { version: 1, vaultSeen: false, v2Seen: false, v2Recovery: null, rebind: null, creators: {} };
+  const fresh: ChannelKeysState = {
+    version: 1, vaultSeen: false, v2Seen: false, v2Recovery: null, rebind: null, creators: {}, encryptedChannels: [],
+  };
   let raw: string;
   try {
     raw = readFileSync(path, 'utf8');
@@ -540,9 +551,15 @@ function loadState(path: string, warn: (m: string) => void): ChannelKeysState {
           ? { key: r.key, attempts: r.attempts, nextAt: r.nextAt }
           : null,
       creators,
+      encryptedChannels: Array.isArray(v.encryptedChannels)
+        ? v.encryptedChannels.filter((n) => Number.isSafeInteger(n) && n > 0).slice(0, MAX_REMEMBERED_ENCRYPTED)
+        : [],
     };
   } catch {
-    warn(`  warning: ${path} is corrupt (kept as ${path}.corrupt) — treating both key vaults as already seen and re-pinning private channel creators.`);
+    warn(
+      `  warning: ${path} is corrupt (kept as ${path}.corrupt) — treating both key vaults as already seen, ` +
+        're-pinning private channel creators; the remembered encrypted channels are lost (the node\'s record decides again).',
+    );
     try {
       renameSync(path, `${path}.corrupt`);
     } catch {
@@ -653,6 +670,7 @@ export class ChannelKeyService {
     this.#network = opts.network;
     this.#statePath = opts.statePath;
     this.#state = loadState(opts.statePath, warn);
+    for (const id of this.#state.encryptedChannels) this.#encryptedChannels.add(id);
     this.#v2 = this.#createV2();
   }
 
@@ -1055,9 +1073,9 @@ export class ChannelKeyService {
   // --- Fetching and verifying keys ----------------------------------------------
 
   /** The node's highest epoch for `channelId` (cached briefly), or null when unknown. */
-  async #nodeHighestEpoch(client: OgmaraClient, channelId: number): Promise<number | null> {
+  async #nodeHighestEpoch(client: OgmaraClient, channelId: number, fresh = false): Promise<number | null> {
     const hit = this.#nodeHighest.get(channelId);
-    if (hit && Date.now() - hit.at < ChannelKeyService.NODE_HIGHEST_TTL_MS) return hit.epoch;
+    if (!fresh && hit && Date.now() - hit.at < ChannelKeyService.NODE_HIGHEST_TTL_MS) return hit.epoch;
     try {
       const info = await client.getKeyCommitment(channelId);
       if (!Number.isSafeInteger(info.epoch) || info.epoch < 0) return null;
@@ -1116,8 +1134,17 @@ export class ChannelKeyService {
     // Registered BEFORE any await, so concurrent callers really share it.
     const p = (async (): Promise<'ok' | 'missing'> => {
       if (opts.cooldown) {
-        const nodeH = await this.#nodeHighestEpoch(this.#client, channelId);
-        if (nodeH === null || epoch > nodeH + EPOCH_MARGIN) return 'missing';
+        // A message names an epoch: fetched only up to the node's CURRENT
+        // highest (0.42.1 follow-up audit: bound the untrusted input, not the
+        // merged keyring) — any member can publish wraps up to highest + 256,
+        // and every one the bot took would be backed up into the shared vault.
+        // A newer epoch than the cached highest (a real rotation) re-reads it
+        // once, within the channel's fetch budget.
+        let nodeH = await this.#nodeHighestEpoch(this.#client, channelId);
+        if (nodeH !== null && epoch > nodeH && epoch <= nodeH + EPOCH_MARGIN && this.#takeFetchBudget(scopeHex, -1)) {
+          nodeH = await this.#nodeHighestEpoch(this.#client, channelId, true);
+        }
+        if (nodeH === null || epoch > nodeH) return 'missing';
         if (epoch === nodeH) {
           // Outside the channel budget (junk elsewhere can't mute it), but its
           // own cooldown: ≤ 3 per minute per (channel, epoch), clients §8.4 item 4.
@@ -1247,7 +1274,10 @@ export class ChannelKeyService {
       }
     };
     const held = tryHeld();
-    if (held) return held;
+    if (held) {
+      this.#noteEncrypted(channelId);
+      return held;
+    }
     const hadKey = this.#keyring.holds(scopeHex, keyEpoch);
     let fetched: 'ok' | 'missing';
     try {
@@ -1257,7 +1287,9 @@ export class ChannelKeyService {
       throw err;
     }
     if (fetched === 'missing') return hadKey ? 'error' : 'waiting';
-    return tryHeld() ?? 'error';
+    const opened = tryHeld();
+    if (opened) this.#noteEncrypted(channelId);
+    return opened ?? 'error';
   }
 
   /**
@@ -1269,7 +1301,7 @@ export class ChannelKeyService {
    * (not final, below the floor, legacy, unverifiable, node unreachable)
    * throws {@link EncryptedSendRefusedError}.
    */
-  async #sendKey(channelId: number, what: string): Promise<{ key: Uint8Array; epoch: number } | null> {
+  async #sendKey(channelId: number, what: string, msgId?: string): Promise<{ key: Uint8Array; epoch: number } | null> {
     const client = this.#client;
     const scope = computeChannelScope(channelId);
     const scopeHex = toHex(scope);
@@ -1277,7 +1309,10 @@ export class ChannelKeyService {
       // "Encrypted?" comes from the channel record (spec audit W2), not only
       // from what this bot holds: after a restart without a vault the keyring
       // is empty, and a plaintext reply into an encrypted channel would leak.
-      if (!this.#keyring.epochs(scopeHex).length && !(await this.#channelEncrypted(client, channelId, what))) return null;
+      // NOT "a key is held": any member can wrap a key to the bot in a
+      // plaintext channel, which would mute every reply there (0.42.1).
+      const sentEncrypted = msgId !== undefined && this.#encryptedMessages.has(msgId);
+      if (!sentEncrypted && !(await this.#channelEncrypted(client, channelId, what))) return null;
       if (this.#paused) {
         throw new EncryptedSendRefusedError(`channel ${channelId}: encrypted channels are paused until the bot restarts — not ${what}.`);
       }
@@ -1289,8 +1324,59 @@ export class ChannelKeyService {
     }
   }
 
-  /** Channels known to be encrypted (a channel never turns encryption off). */
+  /** Channels known to be encrypted: by the channel record, or a message decrypted there (a channel never turns encryption off). */
   readonly #encryptedChannels = new Set<number>();
+
+  /** Message ids this bot sent ENCRYPTED: their edits stay encrypted (bounded FIFO). */
+  readonly #encryptedMessages = new Set<string>();
+
+  /**
+   * Record a message this bot sent encrypted (call after the send succeeded):
+   * an edit of it is always encrypted (or refused), never plaintext — the
+   * reply window may have expired by the time a button press edits it.
+   */
+  rememberEncryptedMessage(msgId: string): void {
+    if (typeof msgId !== 'string' || msgId.length === 0) return;
+    this.#encryptedMessages.delete(msgId);
+    this.#encryptedMessages.add(msgId);
+    if (this.#encryptedMessages.size > 4096) this.#encryptedMessages.delete(this.#encryptedMessages.values().next().value as string);
+  }
+
+  /** Channel id → when a message there was last decrypted (the reply to it goes out encrypted). */
+  readonly #decryptedAt = new Map<number, number>();
+  /** How long a decrypted message makes the channel's replies encrypted (the reply follows within seconds). */
+  static readonly DECRYPTED_REPLY_WINDOW_MS = 120_000;
+
+  /**
+   * A message in `channelId` decrypted: replies in the next minutes are
+   * encrypted, whatever a node's record says. Deliberately NOT "encrypted for
+   * good" (follow-up audit W1): one encrypted message under a key a member
+   * planted in a plaintext channel would otherwise mute the bot there.
+   */
+  #noteEncrypted(channelId: number): void {
+    const now = Date.now();
+    if (this.#decryptedAt.size >= 4096) {
+      for (const [id, t] of this.#decryptedAt) if (now - t >= ChannelKeyService.DECRYPTED_REPLY_WINDOW_MS) this.#decryptedAt.delete(id);
+      if (this.#decryptedAt.size >= 4096) this.#decryptedAt.clear();
+    }
+    this.#decryptedAt.set(channelId, now);
+  }
+
+  /** The record confirmed `channelId` encrypted: remembered for good, and persisted (follow-up audit W2). */
+  #rememberEncrypted(channelId: number): void {
+    this.#encryptedChannels.add(channelId);
+    this.#plainChannels.delete(channelId);
+    const persisted = this.#state.encryptedChannels;
+    if (persisted.includes(channelId)) return;
+    if (persisted.length < MAX_REMEMBERED_ENCRYPTED) {
+      persisted.push(channelId);
+      this.#saveState();
+    } else if (!this.#encListFullWarned) {
+      this.#encListFullWarned = true;
+      this.#warn(`  note: ${MAX_REMEMBERED_ENCRYPTED} encrypted channels remembered — further ones are known for this run only.`);
+    }
+  }
+  #encListFullWarned = false;
   /** Channel id → when it was last seen plaintext (re-checked after {@link ChannelKeyService.PLAIN_RECHECK_MS}). */
   readonly #plainChannels = new Map<number, number>();
   static readonly PLAIN_RECHECK_MS = 300_000;
@@ -1302,6 +1388,8 @@ export class ChannelKeyService {
    */
   async #channelEncrypted(client: OgmaraClient, channelId: number, what: string): Promise<boolean> {
     if (isPrivateRangeId(channelId) || this.#encryptedChannels.has(channelId)) return true;
+    const decrypted = this.#decryptedAt.get(channelId);
+    if (decrypted !== undefined && Date.now() - decrypted < ChannelKeyService.DECRYPTED_REPLY_WINDOW_MS) return true;
     const plainAt = this.#plainChannels.get(channelId);
     if (plainAt !== undefined && Date.now() - plainAt < ChannelKeyService.PLAIN_RECHECK_MS) return false;
     let channel;
@@ -1315,8 +1403,7 @@ export class ChannelKeyService {
     }
     const enc = channel.encryption_enabled === true || channel.channel_type === 2;
     if (enc) {
-      this.#encryptedChannels.add(channelId);
-      this.#plainChannels.delete(channelId);
+      this.#rememberEncrypted(channelId);
     } else if (this.#plainChannels.size < 4096) {
       this.#plainChannels.set(channelId, Date.now());
     }
@@ -1434,7 +1521,7 @@ export class ChannelKeyService {
     text: string,
     buttons?: ButtonRow[],
   ): Promise<Uint8Array | null> {
-    const k = await this.#sendKey(channelId, 'editing');
+    const k = await this.#sendKey(channelId, 'editing', msgId);
     if (k === null) return null;
     try {
       return await buildEncryptedChannelEdit(this.#signer, {

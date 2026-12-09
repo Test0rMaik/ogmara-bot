@@ -372,12 +372,13 @@ export function createV2Engine(deps: V2Deps): V2Engine {
   }
 
   /** This node has no copy of a vault we have seen: ask the other nodes first. */
-  async function adoptFromPeers(stamp: AccountStamp, keys: V2Keys): Promise<'adopted' | 'unreadable' | 'needs_update' | 'none'> {
+  /** `unknown`: the peers could not be asked at all (confirmAbsent threw) — never read as "none". */
+  async function adoptFromPeers(stamp: AccountStamp, keys: V2Keys): Promise<'adopted' | 'unreadable' | 'needs_update' | 'none' | 'unknown'> {
     let answers: PeerAnswer[];
     try {
       ({ answers } = await deps.confirmAbsent());
     } catch {
-      return 'none';
+      return 'unknown';
     }
     if (!stampStillCurrent(deps, stamp)) return 'none';
     const vaults = answers.flatMap((a) => (a.kind === 'vault' ? [a.vault] : []));
@@ -422,7 +423,8 @@ export function createV2Engine(deps: V2Deps): V2Engine {
         // A 404 proves only that THIS node lacks the record.
         const seen = deps.seenMarker(stamp.wallet);
         if (seen !== false) {
-          if ((await adoptFromPeers(stamp, keys)) !== 'none') return;
+          const peer = await adoptFromPeers(stamp, keys);
+          if (peer !== 'none' && peer !== 'unknown') return;
           if (stale()) return;
           deps.log('keyvault v2: node has no copy of a v2 vault this device has seen');
           setState({ k: 'blocked', reason: 'missing', remoteHeader: null }, stamp);
@@ -826,6 +828,8 @@ export function createV2Engine(deps: V2Deps): V2Engine {
           // Another node may still serve the vault: adopt or block on it —
           // never replace a vault that exists elsewhere.
           const peer = await adoptFromPeers(forStamp, keys);
+          // Peers unreachable: Replace cannot rule out a vault held elsewhere.
+          if (peer === 'unknown') return 'failed';
           if (peer !== 'none') return peer;
         }
         if (!stampStillCurrent(deps, forStamp)) return 'stale';

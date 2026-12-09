@@ -815,3 +815,169 @@ describe('ChannelKeyService re-audit round 4 (0.42.0)', () => {
     expect(() => loadOrCreateDeviceIdentity(path, 'klv1otherwallet')).toThrow(/used for wallet/);
   });
 });
+
+describe('ChannelKeyService 0.42.1', () => {
+  it('a key planted in a PLAINTEXT channel does not mute plain replies', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const node = newNode();
+    // A member wraps a key to the bot in a plaintext channel (the node accepts it).
+    node.envelopes.set(3, (await wrapFor(author, signer, id, 3, new Uint8Array(32).fill(8))).record);
+    node.commitment = { epoch: 3, state: 'arbitrated', final: false };
+    const client = fakeClient(node, {
+      getChannel: vi.fn(async () => ({ channel: { key_epoch_floor: 0, channel_type: 0, encryption_enabled: false } })),
+    });
+    const svc = service(client, signer, id);
+    // The bot fetched it (e.g. via a junk frame) — but never decrypted a real message there.
+    const junk = frame(new Uint8Array(32).fill(2), 3, 'junk');
+    expect(await svc.decryptChannelMessage(CH, junk.content, junk.nonce, 3)).toBe('error');
+    expect(await svc.encryptedReplyEnvelope(CH, 'hi', [])).toBeNull(); // plain reply allowed
+  });
+
+  it('a message decrypted in a channel makes the reply to it encrypted, whatever the record says', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const key = new Uint8Array(32).fill(8);
+    const node = newNode();
+    node.envelopes.set(3, (await wrapFor(author, signer, id, 3, key)).record);
+    node.commitment = { epoch: 3, state: 'arbitrated', final: false };
+    const client = fakeClient(node, {
+      getChannel: vi.fn(async () => ({ channel: { key_epoch_floor: 0, channel_type: 0, encryption_enabled: false } })),
+    });
+    const svc = service(client, signer, id);
+    const f = frame(key, 3, 'cmd');
+    expect(await svc.decryptChannelMessage(CH, f.content, f.nonce, 3)).toEqual({ text: 'cmd' });
+    // Not final → refused, but never a plaintext reply.
+    await expect(svc.encryptedReplyEnvelope(CH, 'hi', [])).rejects.toBeInstanceOf(EncryptedSendRefusedError);
+  });
+
+  it('a message cannot make the bot fetch an epoch above the node\'s highest (the flood range)', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const node = newNode();
+    node.commitment = { epoch: 5, state: 'arbitrated', final: false };
+    node.envelopes.set(20, (await wrapFor(author, signer, id, 20, new Uint8Array(32).fill(20))).record);
+    const client = fakeClient(node);
+    const svc = service(client, signer, id);
+    const f = frame(new Uint8Array(32).fill(20), 20, 'flood');
+    expect(await svc.decryptChannelMessage(CH, f.content, f.nonce, 20)).toBe('waiting');
+    expect(client.getKeyEnvelope).not.toHaveBeenCalled();
+  });
+
+  it('a real rotation past the cached highest is still fetched (one fresh re-read)', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const node = newNode();
+    node.commitment = { epoch: 5, state: 'arbitrated', final: false };
+    for (const e of [5, 6]) node.envelopes.set(e, (await wrapFor(author, signer, id, e, new Uint8Array(32).fill(e))).record);
+    const svc = service(fakeClient(node), signer, id);
+    const f5 = frame(new Uint8Array(32).fill(5), 5, 'five');
+    expect(await svc.decryptChannelMessage(CH, f5.content, f5.nonce, 5)).toEqual({ text: 'five' }); // caches highest = 5
+    node.commitment = { epoch: 6, state: 'arbitrated', final: false }; // a member rotates
+    const f6 = frame(new Uint8Array(32).fill(6), 6, 'six');
+    expect(await svc.decryptChannelMessage(CH, f6.content, f6.nonce, 6)).toEqual({ text: 'six' });
+  });
+});
+
+describe('ChannelKeyService 0.42.1 follow-up audit fixes', () => {
+  it('never prunes keys restored from the vault — the shared vault keeps other clients\' history (C1)', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const bk = deriveVaultKeksFromSig(await signer.signKleverMessage(new TextEncoder().encode(VAULT_SIGN_CLAIM))).v1Bk;
+    const scopeHex = toHex(computeChannelScope(CH));
+    const chan: Record<string, Uint8Array> = {};
+    for (let e = 1; e <= 10; e++) chan[`${scopeHex}:${e}`] = new Uint8Array(32).fill(100 + e);
+    chan[`${scopeHex}:2#ns1`] = new Uint8Array(32).fill(77);
+    const node = newNode();
+    node.vault = sealKeyVault(bk, { conv: {}, chan });
+    node.commitment = { epoch: 30, state: 'arbitrated', final: false };
+    for (let e = 11; e <= 20; e++) node.envelopes.set(e, (await wrapFor(author, signer, id, e, new Uint8Array(32).fill(e))).record);
+    const client = fakeClient(node);
+    const svc = service(client, signer, id);
+    await svc.restoreFromVault();
+    const spy = vi.spyOn(Date, 'now');
+    let t = Date.now();
+    try {
+      for (let e = 11; e <= 20; e++) {
+        t += 61_000;
+        spy.mockReturnValue(t);
+        const f = frame(new Uint8Array(32).fill(e), e, `m${e}`);
+        expect(await svc.decryptChannelMessage(CH, f.content, f.nonce, e)).toEqual({ text: `m${e}` });
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    await vi.waitFor(() => expect(client.syncKeyVault).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    const after = openKeyVault(bk, node.vault).chan;
+    for (let e = 1; e <= 10; e++) expect(after[`${scopeHex}:${e}`], `epoch ${e} kept`).toBeDefined();
+    expect(Object.values(after).some((k) => toHex(k) === '4d'.repeat(32))).toBe(true); // the #ns key
+  });
+
+  it('a record-confirmed encrypted channel stays encrypted after a restart, even if the node then says otherwise (W2)', async () => {
+    const signer = await botSigner();
+    const id = identityIn(dir);
+    let enc = true;
+    const client = fakeClient(newNode(), {
+      getChannel: vi.fn(async () => ({ channel: { key_epoch_floor: 0, channel_type: 0, encryption_enabled: enc } })),
+    });
+    await expect(service(client, signer, id).encryptedReplyEnvelope(CH, 'x', [])).rejects.toBeInstanceOf(EncryptedSendRefusedError);
+    enc = false; // a lagging or lying node after a restart
+    await expect(service(client, signer, id).encryptedReplyEnvelope(CH, 'x', [])).rejects.toBeInstanceOf(EncryptedSendRefusedError);
+  });
+
+  it('one decrypted message does not make a plaintext channel encrypted for good (W1)', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const key = new Uint8Array(32).fill(8);
+    const node = newNode();
+    node.envelopes.set(3, (await wrapFor(author, signer, id, 3, key)).record);
+    node.commitment = { epoch: 3, state: 'arbitrated', final: false };
+    const client = fakeClient(node, {
+      getChannel: vi.fn(async () => ({ channel: { key_epoch_floor: 0, channel_type: 0, encryption_enabled: false } })),
+    });
+    const svc = service(client, signer, id);
+    const f = frame(key, 3, 'cmd');
+    expect(await svc.decryptChannelMessage(CH, f.content, f.nonce, 3)).toEqual({ text: 'cmd' });
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ChannelKeyService.DECRYPTED_REPLY_WINDOW_MS + 1000);
+    try {
+      expect(await svc.encryptedReplyEnvelope(CH, 'later', [])).toBeNull(); // plain again after the window
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('ChannelKeyService 0.42.1 round-2 fixes', () => {
+  it('an edit of a message sent encrypted stays encrypted after the reply window (W2)', async () => {
+    const signer = await botSigner();
+    const author = await memberSigner();
+    const id = identityIn(dir);
+    const key = new Uint8Array(32).fill(8);
+    const node = newNode();
+    const w = await wrapFor(author, signer, id, 3, key);
+    node.envelopes.set(3, w.record);
+    node.commitment = { epoch: 3, state: 'arbitrated', key_commitment: toHex(w.commitment), key_ts: w.keyTs, final: true };
+    const client = fakeClient(node, {
+      getChannel: vi.fn(async () => ({ channel: { key_epoch_floor: 0, channel_type: 0, encryption_enabled: false } })),
+    });
+    const svc = service(client, signer, id);
+    const f = frame(key, 3, 'cmd');
+    await svc.decryptChannelMessage(CH, f.content, f.nonce, 3);
+    expect(await svc.encryptedReplyEnvelope(CH, 'card', [])).toBeInstanceOf(Uint8Array);
+    svc.rememberEncryptedMessage('ab'.repeat(32));
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ChannelKeyService.DECRYPTED_REPLY_WINDOW_MS + 60_000);
+    try {
+      expect(await svc.encryptedEditEnvelope(CH, 'ab'.repeat(32), 'updated')).toBeInstanceOf(Uint8Array); // encrypted, not null
+      expect(await svc.encryptedEditEnvelope(CH, 'cd'.repeat(32), 'x')).toBeNull(); // a plain message edits plain
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

@@ -584,6 +584,7 @@ async function run(args: CliArgs): Promise<number> {
         const envelope = await channelKeys.encryptedReplyEnvelope(channelId, text, mentions, buttons);
         if (envelope !== null) {
           const { msg_id } = await publisher.client.sendMessageEnvelope(envelope);
+          channelKeys.rememberEncryptedMessage(msg_id);
           return { msgId: msg_id };
         }
         const { msg_id } = await publisher.client.sendMessage(channelId, text, {

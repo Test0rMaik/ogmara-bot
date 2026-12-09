@@ -5,6 +5,35 @@ All notable changes to ogmara-bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.42.1] - 2026-12-09
+
+### Fixed
+
+- **A key planted in a plaintext channel muted the bot there.** Any channel
+  member can wrap a key to the bot (the node accepts it in plaintext channels
+  too), and "holds a key" counted as "encrypted channel", so every reply was
+  refused. "Encrypted?" now comes from the channel record (a channel the record
+  once confirmed encrypted is remembered, also across restarts, so a lagging or
+  lying node cannot get plaintext replies there), the private-channel id range,
+  or a message the bot decrypted in that channel in the last two minutes (the
+  reply to it goes out encrypted).
+- Shared vault engine: v2 "Replace" fails when the check of the other nodes
+  itself fails (the bot never replaces; kept identical to the clients).
+
+### Security
+
+- **Other members could grow the wallet's key vault through the bot.** Any
+  member may publish key wraps to the bot up to 256 epochs above the node's
+  newest, and every one the bot fetched was backed up. A message now makes the
+  bot fetch a key only up to the node's CURRENT newest epoch (re-read once when a
+  message names a newer one, within the fetch budget). Known limitation: in a
+  public channel any member may legitimately start a new epoch, so a member who
+  keeps rotating can still add keys over time; the SDK's per-channel caps apply.
+- **An edit of a message the bot sent encrypted** (e.g. a button-row update
+  minutes later) is itself always encrypted or refused, never sent as plaintext.
+  (If the node refuses the edit, the fresh reply that replaces it follows the
+  normal reply rule above.)
+
 ## [0.42.0] - 2026-12-09
 
 Post-quantum hardening, bot side (protocol §2.4, §2.5.1, §8; post-quantum
