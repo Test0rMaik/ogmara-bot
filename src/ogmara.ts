@@ -307,6 +307,9 @@ export class OgmaraPublisher {
     const client = new OgmaraClient({
       nodeUrl: config.node.url,
       timeout: config.node.timeoutMs,
+      // 0.42.0: the SDK itself refuses a node on another network than the
+      // configured one (every signature and the post-quantum rules bind to it).
+      expectedNetwork: config.node.network,
     }).withSigner(signer);
 
     // `.withSigner()` repoints `signer.networkProvider` at THIS client, but

@@ -35,7 +35,13 @@ import {
 } from './config.js';
 import { watchConfigFile, type ConfigWatcher } from './configWatcher.js';
 import { applyProfile, checkRegistration, fetchProfile, registerWallet, uploadAvatar } from './identity.js';
-import { ChannelKeyService, DeviceIdentityError, loadOrCreateDeviceIdentity } from './channelKeys.js';
+import {
+  ChannelKeyService,
+  DeviceIdentityError,
+  EncryptedSendRefusedError,
+  channelKeysStatePath,
+  loadOrCreateDeviceIdentity,
+} from './channelKeys.js';
 import { KleverError, REGISTRATION_COST_KLV } from './klever.js';
 import { Ledger } from './ledger.js';
 import { LockError, acquireDataLock } from './lock.js';
@@ -496,14 +502,18 @@ async function run(args: CliArgs): Promise<number> {
   // (DeviceIdentityError, caught below) rather than silently mint a fresh
   // identity over a corrupt one: that would orphan every key already
   // wrapped to the old device.
-  const deviceIdentity = loadOrCreateDeviceIdentity(effective.storage.deviceEncPath);
+  const deviceIdentity = loadOrCreateDeviceIdentity(effective.storage.deviceEncPath, publisher.address);
   const channelKeys = new ChannelKeyService(publisher.client, publisher.signer, deviceIdentity, (m) =>
-    console.warn(m),
-  );
+    console.warn(m), {
+    // The CONFIGURED network: bindings, wrap verification and the vault
+    // claim bind to it (the client refuses a node on another one).
+    network: effective.node.network,
+    statePath: channelKeysStatePath(effective.storage.deviceEncPath, effective.node.network, publisher.address),
+  });
   // Both best-effort — a hiccup here must not stop the bot starting, since
   // posting/news work regardless. It only means this run cannot receive new
   // channel keys (binding) or recover previously-known ones (vault) yet.
-  const binding = await channelKeys.ensureBinding(publisher.address, effective.node.network);
+  const binding = await channelKeys.ensureBinding(publisher.address);
   await channelKeys.restoreFromVault();
   console.log(`DeviceEnc: ${binding} (device ${deviceIdentity.deviceId.slice(0, 12)}…) for encrypted channels`);
 
@@ -595,7 +605,10 @@ async function run(args: CliArgs): Promise<number> {
             ...(buttons !== undefined && { buttons }),
           });
           return true;
-        } catch {
+        } catch (err) {
+          // An encrypted channel whose key may not be used now: a fresh reply
+          // would be refused the same way — report it, don't retry.
+          if (err instanceof EncryptedSendRefusedError) throw err;
           // Expired edit window, msgId not this wallet's own message, or a
           // node/network error — all ordinary, expected outcomes here (see
           // `editReply`'s doc comment on `CommandsDeps`), not something to
@@ -612,6 +625,8 @@ async function run(args: CliArgs): Promise<number> {
             // what makes a live node.url change actually take effect the
             // moment reconnectChannelSubscription() is called below.
             nodeUrl: effective.node.url,
+            // 0.42.0: refuse a node on another network than the configured one.
+            expectedNetwork: effective.node.network,
             channels: channels.map((id) => String(id)),
             signer: publisher.signer,
             onEvent: (event) => {
@@ -767,7 +782,7 @@ async function run(args: CliArgs): Promise<number> {
    */
   function rebuildNodeConnections(): void {
     publisher.rebuildClient();
-    channelKeys.setClient(publisher.client);
+    channelKeys.setClient(publisher.client, effective.node.network);
     // Undefined if the commands module isn't enabled, or its subscription
     // isn't currently connected — nothing to reconnect in that case.
     reconnectChannelSubscription?.();

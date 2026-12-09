@@ -5,6 +5,125 @@ All notable changes to ogmara-bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.42.0] - 2026-12-09
+
+Post-quantum hardening, bot side (protocol §2.4, §2.5.1, §8; post-quantum
+plan Phase 5), plus the 0.41.0 audit items carried into this release
+(channel-key handling rebuilt on the SDK keyring). Requires `@ogmara/sdk`
+^0.74.0; hybrid keys need an l2-node listing `pq_kem_v1` (0.156.0+).
+
+### Added
+
+- **Post-quantum device key.** The identity file (`storage.deviceEncPath`,
+  default `data/device-enc.json`) moves to version 2 with an X-Wing seed
+  (`kemSeedHex`). A version-1 file is upgraded in place on the first start: the
+  device id and X25519 key are kept, so every key already wrapped to the bot
+  stays readable. The file now records its wallet: a different wallet with the
+  same file is refused (one device identity per account). The KEM seed is also
+  kept in `device-enc.json.kem`; any other seed found there is kept aside under
+  a name unique to its wallet, device, key and seed (never overwritten), so the
+  seed bound for a device key is reused if its file is ever rolled back or
+  restored. A different existing `.v1.bak` is likewise kept under its own
+  fingerprint. The version-1 file is kept
+  as `device-enc.json.v1.bak` — **0.41 and older refuse a version-2 file**, so
+  restore that copy to roll back (keep the `.kem` file). Every write goes to a
+  temp file that is synced and read back before it replaces the original (a
+  failed write leaves no stray copy); a corrupt or unreadable file stops the bot
+  instead of minting a new identity.
+- **Binding v2.** On a node that lists `pq_kem_v1` the bot binds its KEM key
+  (one wallet signature) so members wrap channel keys to it hybrid
+  (ML-KEM-768 + X25519). It re-binds when the node lists only a v1 binding,
+  never binds blind when `/health` does not answer, and reports (never retries
+  silently) `enc_key_revoked`, `enc_key_revocations_full` and a KEM key bound
+  for another seed — those need the operator to move the identity file aside.
+- **Hybrid unwrap.** Channel keys are unwrapped by `wrap_alg` (classic keys stay
+  readable).
+- **Key vault v2** through the shared engine (`src/keyVaultV2Core.ts`, the same
+  rules as web/desktop/mobile): restored before v1, published and read back
+  before v1, keeps every slot of the header. The bot never creates a v2 vault —
+  it adopts and maintains one another client of the wallet created (it has no
+  UI for the explicit action, and an unconfirmed "not found" must not create
+  one).
+- **`data/channel-keys-state.<network>.<wallet>.json`** (next to the identity file,
+  0600): the "vault seen" markers for v1 and v2, the re-bind backoff and the
+  creators pinned for private channels. A corrupt file is kept as `.corrupt` and
+  both vaults then count as seen.
+
+### Changed
+
+- **Channel keys live in the SDK `ChannelKeyring`** (alternates, alias names,
+  caps against node floods, export tokens), shared with the other clients.
+- Concurrent messages in a new epoch share one key fetch (both are answered).
+  Key fetches driven by message payloads have a per-epoch cooldown inside a
+  per-channel budget (4 per minute); an epoch the node cannot hold costs
+  nothing and the node's newest epoch is always fetched — junk messages can no
+  longer mute the bot. A v2 vault restore that failed at startup is
+  retried on the next backup; v2 failures are logged.
+- **Replies only under the channel's newest FINAL key that the bot verified.**
+  A key that can still be superseded, an epoch below the floor, a commitment-less
+  (legacy) epoch or an unreachable node now refuses the encrypted reply.
+- **The SDK client and the channel WebSocket refuse a node on another network**
+  than `node.network` (`expectedNetwork`). A live `node.network` change pauses encrypted channels
+  until the bot restarts (the keyring, vault markers and pins belong to the
+  network it started on).
+- `@ogmara/sdk` ^0.73.0 → ^0.74.0.
+
+### Security
+
+- **Node-served keys are verified** (0.41.0 audit W4(a)): every wrap that
+  carries a key commitment goes through `verifyChannelKeyWrap` — signed
+  envelope, bound to this channel, wallet and device, author a verified member
+  (private channels: member proofs against the creator pinned on first use),
+  commitment matching the unwrapped key. Before, a hostile node or a squatting
+  member could choose the key the bot replied under.
+- **An encrypted reply that cannot be sent is dropped, never sent as
+  plaintext.** Before, a failed floor check returned "no key" and the reply went
+  out in cleartext into the encrypted channel. Whether a channel is encrypted
+  now comes from the channel record (private, or `encryption_enabled`), not only
+  from the keys the bot holds; when it cannot be checked, nothing is sent.
+- **Post-quantum floor on send:** once the post-quantum gate is on for the
+  configured network, the bot does not reply in a private channel under a key
+  established before the activation (it waits for a member to rotate). The
+  key-epoch floor applies to private channels and is ignored when it is
+  implausibly far above the node's newest epoch.
+- **The bot never creates a key vault, and never replaces one after a "not
+  found"** (0.41.0 audit W-B): every key it holds can be fetched again from its
+  own envelopes, while a "not found" may be a node that has not synced the
+  wallet's real vault — a first publish there replaced it network-wide. It only
+  merges into a vault it read; the "seen" markers are persisted across
+  restarts.
+- Vault writes happen only when the keyring actually changed; repeated
+  re-fetches of a key already held (e.g. driven by junk messages) no longer
+  cause vault writes.
+- **Persisted re-bind backoff** (1 h → 4 h → 24 h, 0.41.0 audit N1): a
+  crash-looping bot no longer spends one of the wallet's 10 DeviceEnc bindings
+  per hour on every start.
+- **An unreadable identity file (e.g. root-owned after a `sudo` run) no longer
+  leads to a new identity renamed over it** — only a missing file starts fresh.
+- A junk frame no longer discards a held key or the candidate the node served
+  (0.41.0 audit N-3); a backup whose merge changed nothing is not published
+  (N-4). `npm audit`: 0.
+
+### Known limitations
+
+- `key_wrap_pq_required`: not applicable — the bot never publishes key wraps
+  (neither did 0.41), so the node's refusal of classic wraps never reaches it.
+- Commitment-less (pre-l2-node-0.143) channel epochs stay readable but the bot
+  does not reply under them; such channels get bot replies again once a member
+  rotates the key.
+- The bot does not rotate its device key on its own (a revoked or conflicting
+  key is reported for the operator).
+- The upgrade binds an existing version-1 identity file to the wallet that runs
+  it; use a separate `storage.deviceEncPath` per wallet.
+- While rolled back to 0.41, keys members wrapped hybrid to the bot during 0.42
+  cannot be opened (0.41 has no KEM seed), and 0.41's own vault rules apply.
+- An identity file whose device id is not 64 hex characters (never written by
+  any release) is refused as corrupt, and a version-1 file whose device key was
+  already used for another wallet is refused (one identity per account).
+- An identity file (or its `.kem` / `.v1.bak` companions) that cannot be written
+  — e.g. a read-only data directory during the upgrade — stops the start with a
+  clear message. The state file only warns when it cannot be saved.
+
 ## [0.41.0] - 2026-12-04
 
 ### Changed

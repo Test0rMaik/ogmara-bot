@@ -89,7 +89,9 @@ export interface CommandsDeps {
    * actually this wallet's own message, a node/network error) rather than
    * throwing — the caller decides how to recover (see `sendEdit` below),
    * and "the edit didn't apply" is an ordinary, expected outcome here, not
-   * an exceptional one.
+   * an exceptional one. The one exception (0.42.0): it throws when the
+   * channel is encrypted but no key may be used right now — a fresh reply
+   * would be refused the same way, so it propagates like a failed `reply`.
    */
   readonly editReply: (
     channelId: number,
