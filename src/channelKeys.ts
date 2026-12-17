@@ -64,6 +64,7 @@ import {
   generateDeviceEncKeypair,
   kemPublicKeyHex,
   nodeSupports,
+  pqActivationMatches,
   openKeyVault,
   sealKeyVault,
   unwrapKeyForDevice,
@@ -742,6 +743,16 @@ export class ChannelKeyService {
       health = null;
     }
     const pq = nodeSupports(health, FEATURE_PQ_KEM_V1);
+    if (health && !pqActivationMatches(health, network)) {
+      // The node and this bot's SDK disagree on the post-quantum activation
+      // instant (e.g. a testnet node before l2-node 0.157.0, or a bot whose
+      // SDK predates 0.75.0): the send floor below follows the bot's compiled
+      // value, so the operator must bring both to current releases.
+      this.#warn(
+        '  warning: the node reports another post-quantum activation instant than this bot — ' +
+          'update the node (l2-node 0.157.0+) or the bot so both use the same value.',
+      );
+    }
     try {
       const existing = await client.getEncKeys(walletAddress);
       const ours = existing.keys.filter(

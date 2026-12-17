@@ -5,6 +5,27 @@ All notable changes to ogmara-bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.42.2] - 2026-12-16
+
+### Changed
+
+- **`@ogmara/sdk` ^0.75.0: the testnet post-quantum activation instant
+  (2027-01-08T00:00:00Z) is now compiled in.** From then on the bot's send
+  floor refuses a private channel's key established before the activation
+  (it waits for a member to rotate); before this release the bot treated
+  testnet as never activating. **Update the bot before 2027-01-08.**
+
+### Added
+
+- A startup warning when the node reports another post-quantum activation
+  instant than the bot (e.g. a testnet node before l2-node 0.157.0).
+
+### Security
+
+- protobufjs 7.6.6 (runtime, via `@google/genai`; only used by the optional
+  Gemini module): GHSA-vr58-973w-rrxh (unbounded recursion) and
+  GHSA-85hq-9rm8-3w8q (decoding across message boundaries). `npm audit fix`.
+
 ## [0.42.1] - 2026-12-09
 
 ### Fixed
